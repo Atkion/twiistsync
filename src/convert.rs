@@ -7,18 +7,19 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 
 use nightscout::{DocumentBase, Entry, LoopCob, LoopIob, PumpBattery, PumpStatus, Treatment};
 use rust_decimal_macros::dec;
 
-use crate::blobs;
+use crate::blobs::{self, GlucoseRecord};
 use crate::log_info;
 use crate::models::{
     Details, Event, InsulinDose, LoopAlgorithm, Meal, Package, RawBlob, Status, Summary,
 };
-use crate::ns_docs::{CorrectionRange, Devicestatus, LoopStatus, OverrideStatus};
+use crate::ns_docs::{CorrectionRange, Devicestatus, LoopPredicted, LoopStatus, OverrideStatus};
 
 pub const APP_NAME: &str = "TwiistSync";
 
@@ -566,7 +567,10 @@ fn cassette_change_to_treatment(summary: &Summary, device: &Option<String>) -> O
 /// Build the current IOB/COB, pump, and override status document.
 fn package_to_devicestatus(status: &Status, device: &Option<String>) -> Option<Devicestatus> {
     let algo = status.loop_algorithm.as_ref();
-    let loop_ = loop_status(status.details.as_ref(), algo);
+    let loop_ = loop_status(status.details.as_ref(), algo).map(|l| LoopStatus {
+        predicted: forecast_to_predicted(status.glucose_forecast.as_ref()),
+        ..l
+    });
     let summary_date = status.summary.as_ref().and_then(|s| s.glucose_date);
     let pump_clock = status.date.or(summary_date);
     let pump = status
@@ -620,7 +624,48 @@ fn loop_status(details: Option<&Details>, algo: Option<&LoopAlgorithm>) -> Optio
             cob: Some(v),
             timestamp: Some(ts.to_rfc3339()),
         }),
+        predicted: None,
     })
+}
+
+/// Decode `glucoseForecast` into the curve the iOS Loop app uploads.
+fn forecast_to_predicted(blob: Option<&RawBlob>) -> Option<LoopPredicted> {
+    let b64 = blob?.data.as_deref()?;
+    let records = match blobs::decode_glucose_blob(b64) {
+        Ok(r) => r,
+        Err(e) => {
+            log_info!("glucoseForecast decode failed ({e:#}); skipping forecast");
+            return None;
+        }
+    };
+    Some(LoopPredicted {
+        start_date: records.first()?.at.to_rfc3339(),
+        values: five_minute_values(&records)?,
+    })
+}
+
+/// Read a forecast at exact five-minute steps from its first point.
+///
+/// Twiist's first point is the latest reading and the rest fall on the clock's
+/// five-minute marks, so the first gap is short. Readers assume even spacing;
+/// passing the points through would draw the curve up to five minutes late.
+fn five_minute_values(records: &[GlucoseRecord]) -> Option<Vec<i64>> {
+    if records.len() < 2 || !records.is_sorted_by(|a, b| a.at < b.at) {
+        return None;
+    }
+    let mut values = Vec::with_capacity(records.len());
+    let mut at = records[0].at;
+    for pair in records.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        let span = Decimal::from((to.at - from.at).num_seconds());
+        while at <= to.at {
+            let elapsed = Decimal::from((at - from.at).num_seconds());
+            let mgdl = from.mgdl + (to.mgdl - from.mgdl) * elapsed / span;
+            values.push(mgdl.round().to_i64()?);
+            at += TimeDelta::minutes(5);
+        }
+    }
+    Some(values)
 }
 
 /// The glucose-target override Twiist reports, or an inactive marker so
@@ -788,6 +833,73 @@ mod tests {
         let cob = loop_.cob.as_ref().expect("cob present");
         assert_eq!(cob.cob, Some(dec!(0.0)));
         assert_eq!(cob.timestamp.as_deref(), Some("2026-04-20T19:47:52+00:00"));
+    }
+
+    fn forecast_blob(records: &[(DateTime<Utc>, u32)]) -> RawBlob {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use std::io::Write;
+
+        let mut encoder =
+            flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        for (at, mgdl_x100) in records {
+            let ts = (at.timestamp() - blobs::TWIIST_EPOCH_UNIX) as u32;
+            encoder.write_all(&ts.to_le_bytes()).unwrap();
+            encoder.write_all(&mgdl_x100.to_le_bytes()).unwrap();
+        }
+        RawBlob {
+            data: Some(STANDARD.encode(encoder.finish().unwrap())),
+        }
+    }
+
+    fn at(h: u32, m: u32, s: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 4, 20, h, m, s).unwrap()
+    }
+
+    #[test]
+    fn devicestatus_carries_forecast_at_even_steps() {
+        let mut status = status_with(Some((dec!(1.2), at(19, 11, 0))), None, None, None, None);
+        // A one-minute first gap, then the clock's five-minute marks.
+        status.glucose_forecast = Some(forecast_blob(&[
+            (at(19, 14, 0), 10_000),
+            (at(19, 15, 0), 10_100),
+            (at(19, 20, 0), 11_100),
+            (at(19, 25, 0), 12_100),
+        ]));
+
+        let ds = package_to_devicestatus(&status, &device()).expect("emits a doc");
+        let doc = serde_json::to_value(&ds).unwrap();
+
+        assert_eq!(
+            doc["loop"]["predicted"],
+            serde_json::json!({
+                "startDate": "2026-04-20T19:14:00+00:00",
+                "values": [100, 109, 119],
+            })
+        );
+    }
+
+    #[test]
+    fn devicestatus_omits_unusable_forecast() {
+        let unusable = [
+            None,
+            Some(RawBlob { data: None }),
+            Some(RawBlob {
+                data: Some("not base64!".to_string()),
+            }),
+            Some(forecast_blob(&[])),
+            Some(forecast_blob(&[(at(19, 14, 0), 10_000)])),
+            Some(forecast_blob(&[
+                (at(19, 20, 0), 10_000),
+                (at(19, 15, 0), 10_000),
+            ])),
+        ];
+        for forecast in unusable {
+            let mut status = status_with(Some((dec!(1.2), at(19, 11, 0))), None, None, None, None);
+            status.glucose_forecast = forecast;
+            let ds = package_to_devicestatus(&status, &device()).expect("still emits a doc");
+            let doc = serde_json::to_value(&ds).unwrap();
+            assert!(doc["loop"].get("predicted").is_none());
+        }
     }
 
     #[test]

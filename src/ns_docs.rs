@@ -34,6 +34,17 @@ pub struct LoopStatus {
     pub failure_reason: Option<String>,
     pub iob: Option<LoopIob>,
     pub cob: Option<LoopCob>,
+    pub predicted: Option<LoopPredicted>,
+}
+
+/// The algorithm's glucose forecast. Readers place value `n` at
+/// `start_date` plus `n` five-minute steps.
+#[derive(Serialize, Debug, Clone, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoopPredicted {
+    pub start_date: String,
+    /// mg/dL.
+    pub values: Vec<i64>,
 }
 
 /// A glucose-target override in the shape the iOS Loop app uploads.
