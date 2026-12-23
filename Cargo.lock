@@ -901,7 +901,7 @@ dependencies = [
 [[package]]
 name = "nightscout"
 version = "0.1.0"
-source = "git+https://github.com/Atkion/nightscout-rs.git?rev=fe1b3f1200803a57b7a9c8555dbaec76213b016d#fe1b3f1200803a57b7a9c8555dbaec76213b016d"
+source = "git+https://github.com/Atkion/nightscout-rs.git?rev=a76993e46cda0e0a6b5bdf347bd4ddc6e6c99d72#a76993e46cda0e0a6b5bdf347bd4ddc6e6c99d72"
 dependencies = [
  "anyhow",
  "chrono",

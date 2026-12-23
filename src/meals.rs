@@ -6,9 +6,15 @@
 //! of edit and leaves a duplicate for the second, so meals are reconciled
 //! instead: within the span the package's meal history covers, it is the
 //! truth, and Nightscout's synced meals are made to match it on every sync.
+//!
+//! Nocturne, which speaks the same API, differs in three ways handled here:
+//! it returns ids of its own instead of `meal-<epoch secs>`, it keeps the
+//! absorption time and food in Loop's fields but not in `duration` and
+//! `reason`, and it silently drops a POST under the id of a deleted meal.
 
 use chrono::{DateTime, Utc};
 use rust_decimal::Decimal;
+use rust_decimal::prelude::ToPrimitive;
 use serde::{Deserialize, Serialize};
 
 use nightscout::client::DeleteMode;
@@ -27,6 +33,7 @@ const MAX_DELETIONS: usize = 3;
 
 /// The fields of a Nightscout meal that reconciling reads.
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct NsMeal {
     identifier: Option<String>,
     date: Option<i64>,
@@ -36,36 +43,99 @@ struct NsMeal {
     #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
     duration: Option<Decimal>,
     reason: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
+    absorption_time: Option<Decimal>,
 }
 
 impl NsMeal {
     /// Posted by twiistsync or its Tidepool backfill, as opposed to entered
     /// in Nightscout by hand.
     fn is_synced(&self) -> bool {
-        self.identifier
-            .as_deref()
-            .is_some_and(|id| id.starts_with("meal-"))
+        (self.keeps_our_id() || self.has_nocturne_id())
             && matches!(
                 self.app.as_deref(),
                 Some(app) if app == crate::convert::APP_NAME || app == tidepoolsync::APP_NAME
             )
     }
 
+    fn keeps_our_id(&self) -> bool {
+        self.identifier
+            .as_deref()
+            .is_some_and(|id| id.starts_with("meal-"))
+    }
+
+    /// Whether the server replaced our id with a 24-digit hex one.
+    fn has_nocturne_id(&self) -> bool {
+        self.identifier
+            .as_deref()
+            .is_some_and(|id| id.len() == 24 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
+
+    /// The `meal-<epoch secs>` id this meal was posted under.
+    fn meal_id(&self) -> Option<String> {
+        if self.keeps_our_id() {
+            return self.identifier.clone();
+        }
+        self.date.map(|ms| format!("meal-{}", ms / 1000))
+    }
+
+    fn is(&self, meal: &Treatment) -> bool {
+        meal.base.identifier.is_some() && self.meal_id() == meal.base.identifier
+    }
+
     fn matches(&self, meal: &Treatment) -> bool {
-        self.carbs == meal.carbs
-            && self.duration == meal.duration
-            && self.reason.as_deref() == meal.reason.as_deref()
+        if self.carbs != meal.carbs {
+            return false;
+        }
+        if self.keeps_our_id() {
+            self.duration == meal.duration && self.reason.as_deref() == meal.reason.as_deref()
+        } else {
+            // Nocturne ignores a patched food, so comparing it would patch
+            // the meal again on every sync.
+            self.absorption_time == absorption_minutes(meal).map(Decimal::from)
+        }
+    }
+}
+
+/// Absorption time in whole minutes, the only form Nocturne accepts.
+fn absorption_minutes(meal: &Treatment) -> Option<i64> {
+    meal.duration?.round().to_i64()
+}
+
+/// A meal as posted: also carries the absorption time and food in the fields
+/// the iOS Loop app uses, which are the ones Nocturne reads.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MealDocument<'a> {
+    #[serde(flatten)]
+    treatment: &'a Treatment,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    absorption_time: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    food_type: Option<&'a str>,
+}
+
+impl<'a> MealDocument<'a> {
+    fn new(meal: &'a Treatment) -> Self {
+        Self {
+            treatment: meal,
+            absorption_time: absorption_minutes(meal),
+            food_type: meal.reason.as_deref(),
+        }
     }
 }
 
 /// What a PATCH sets on a meal whose values changed.
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct MealFields<'a> {
     #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
     carbs: Option<Decimal>,
     #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
     duration: Option<Decimal>,
     reason: Option<&'a str>,
+    absorption_time: Option<i64>,
+    food_type: Option<&'a str>,
 }
 
 /// What it takes to make Nightscout's synced meals match the package's.
@@ -97,11 +167,7 @@ fn plan<'a>(
     let synced: Vec<&NsMeal> = existing.iter().filter(|doc| doc.is_synced()).collect();
     let mut plan = Plan::default();
     for meal in package_meals {
-        match synced
-            .iter()
-            .copied()
-            .find(|doc| doc.identifier == meal.base.identifier)
-        {
+        match synced.iter().copied().find(|doc| doc.is(meal)) {
             None => plan.create.push(meal),
             Some(doc) if doc.matches(meal) => plan.unchanged += 1,
             Some(doc) => plan.update.push((meal, doc)),
@@ -116,11 +182,7 @@ fn plan<'a>(
             doc.date
                 .is_some_and(|date| (since..=uploaded).contains(&date))
         })
-        .filter(|doc| {
-            !package_meals
-                .iter()
-                .any(|meal| meal.base.identifier == doc.identifier)
-        })
+        .filter(|doc| !package_meals.iter().any(|meal| doc.is(meal)))
         .collect();
     if stale.len() > MAX_DELETIONS {
         plan.withheld = stale;
@@ -152,7 +214,7 @@ pub fn reconcile(
     };
     let query = format!(
         "eventType=Carb%20Correction&date$gte={since}&limit=1000\
-         &fields=identifier,date,app,carbs,duration,reason"
+         &fields=identifier,date,app,carbs,duration,reason,absorptionTime"
     );
     let existing: Vec<NsMeal> = match ns.search("treatments", &query) {
         Ok(docs) => docs,
@@ -169,9 +231,13 @@ pub fn reconcile(
     stats.skipped += plan.unchanged;
     for meal in plan.create {
         post(meal, Some(ns), dry_run, stats);
+        if !dry_run && let Err(e) = repost_if_dropped(meal, ns) {
+            stats.fail += 1;
+            eprintln!("meal reconcile: checking a new meal was stored failed: {e:#}");
+        }
     }
     for (meal, doc) in plan.update {
-        let id = meal.base.identifier.as_deref().unwrap_or_default();
+        let id = doc.identifier.as_deref().unwrap_or_default();
         println!(
             "meal reconcile: updating {id} to {} g{note}; Nightscout had {} g",
             grams(meal.carbs),
@@ -184,6 +250,8 @@ pub fn reconcile(
             carbs: meal.carbs,
             duration: meal.duration,
             reason: meal.reason.as_deref(),
+            absorption_time: absorption_minutes(meal),
+            food_type: meal.reason.as_deref(),
         };
         match ns.patch_document("treatments", id, &fields) {
             Ok(()) => stats.ok += 1,
@@ -229,8 +297,32 @@ pub fn reconcile(
     }
 }
 
+/// Post `meal` again under a fresh id if the server accepted it but didn't
+/// store it.
+///
+/// Nocturne remembers the ids of deleted documents and answers a POST under
+/// one with a 201 that stores nothing. A meal that leaves the package and
+/// returns, or is moved and moved back, would otherwise be lost.
+fn repost_if_dropped(meal: &Treatment, ns: &NightscoutClient) -> anyhow::Result<()> {
+    let date = meal.base.date;
+    let query = format!(
+        "eventType=Carb%20Correction&date$gte={date}&date$lte={date}&limit=10\
+         &fields=identifier,date,app"
+    );
+    let stored: Vec<NsMeal> = ns.search("treatments", &query)?;
+    if stored.iter().any(|doc| doc.is(meal)) {
+        return Ok(());
+    }
+    let mut meal = meal.clone();
+    let id = meal.base.identifier.take().unwrap_or_default();
+    let fresh = format!("{id}-{}", Utc::now().timestamp());
+    println!("meal reconcile: {id} was accepted but not stored; posting it as {fresh}");
+    meal.base.identifier = Some(fresh);
+    dispatch::dispatch("treatments", &MealDocument::new(&meal), Some(ns), false)
+}
+
 fn post(meal: &Treatment, ns: Option<&NightscoutClient>, dry_run: bool, stats: &mut SyncStats) {
-    match dispatch::dispatch("treatments", meal, ns, dry_run) {
+    match dispatch::dispatch("treatments", &MealDocument::new(meal), ns, dry_run) {
         Ok(()) => stats.ok += 1,
         Err(e) => {
             stats.fail += 1;
@@ -277,6 +369,18 @@ mod tests {
             carbs: Some(grams),
             duration: Some(dec!(180)),
             reason: Some("🌮".to_string()),
+            absorption_time: None,
+        }
+    }
+
+    /// The same meal as Nocturne returns it.
+    fn nocturne_meal(secs: i64, grams: Decimal, app: &str) -> NsMeal {
+        NsMeal {
+            identifier: Some(format!("01a2a531e6ad75e9{secs:08x}")),
+            duration: Some(dec!(0)),
+            reason: None,
+            absorption_time: Some(dec!(180)),
+            ..ns_meal(secs, grams, app)
         }
     }
 
@@ -299,6 +403,43 @@ mod tests {
         let plan = plan(&package, &existing, UPLOADED);
         assert_eq!(plan.unchanged, 1);
         assert!(plan.create.is_empty() && plan.update.is_empty() && plan.delete.is_empty());
+    }
+
+    #[test]
+    fn nocturne_meals_are_recognised_by_date() {
+        let package = [package_meal(T0, dec!(50)), package_meal(T0 + 60, dec!(20))];
+        let existing = [
+            nocturne_meal(T0, dec!(50), crate::convert::APP_NAME),
+            nocturne_meal(T0 + 60, dec!(15), tidepoolsync::APP_NAME),
+            nocturne_meal(T0 + 120, dec!(9), crate::convert::APP_NAME),
+            nocturne_meal(T0 + 180, dec!(30), "someone else"),
+        ];
+        let plan = plan(&package, &existing, UPLOADED);
+        assert_eq!(plan.unchanged, 1);
+        assert_eq!(plan.update.len(), 1);
+        assert_eq!(plan.update[0].1.date, Some((T0 + 60) * 1000));
+        assert_eq!(ids(plan.delete), ids([&existing[2]]));
+        assert!(plan.create.is_empty());
+    }
+
+    #[test]
+    fn an_absorption_time_edit_updates_a_nocturne_meal() {
+        let package = [package_meal(T0, dec!(50))];
+        let existing = [NsMeal {
+            absorption_time: Some(dec!(240)),
+            ..nocturne_meal(T0, dec!(50), crate::convert::APP_NAME)
+        }];
+        assert_eq!(plan(&package, &existing, UPLOADED).update.len(), 1);
+    }
+
+    #[test]
+    fn posted_meals_carry_loop_fields() {
+        let meal = package_meal(T0, dec!(50));
+        let doc = serde_json::to_value(MealDocument::new(&meal)).unwrap();
+        assert_eq!(doc["identifier"], format!("meal-{T0}"));
+        assert_eq!(doc["carbs"].to_string(), "50");
+        assert_eq!(doc["absorptionTime"], 180);
+        assert_eq!(doc["foodType"], "🌮");
     }
 
     #[test]
@@ -413,6 +554,8 @@ mod tests {
             carbs: Some(dec!(58)),
             duration: Some(dec!(180.0)),
             reason: Some("🌮"),
+            absorption_time: Some(180),
+            food_type: Some("🌮"),
         };
         let json: serde_json::Value = serde_json::to_value(&fields).unwrap();
         assert!(json["carbs"].is_number(), "{json}");

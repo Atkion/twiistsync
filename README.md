@@ -4,6 +4,8 @@ Sync data from Twiist Pump into Nightscout.
 
 The Twiist Insight Follower API is used for real time data, while Tidepool may optionally be used for historical backfill.
 
+Nocturne works as the target too (tested with 0.4.1): put its address and an access token in the `nightscout` section. It doesn't store `Suspend Pump` and `Resume Pump`. If it already holds treatments imported from the Nightscout this used to post to, those are updated rather than posted again; stop that import before switching.
+
 
 ## Config
 

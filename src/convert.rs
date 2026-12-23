@@ -717,9 +717,10 @@ fn summary_to_pump_status(
     status_date: Option<DateTime<Utc>>,
 ) -> Option<PumpStatus> {
     let reservoir = summary.pump_cassette_volume_units;
+    // Nocturne rejects the whole devicestatus if this has a decimal point.
     let battery_percent = summary
         .pump_battery_level
-        .map(|lvl| lvl * Decimal::from(100));
+        .map(|lvl| (lvl * Decimal::from(100)).round());
     if reservoir.is_none() && battery_percent.is_none() {
         return None;
     }
@@ -899,6 +900,16 @@ mod tests {
             let ds = package_to_devicestatus(&status, &device()).expect("still emits a doc");
             let doc = serde_json::to_value(&ds).unwrap();
             assert!(doc["loop"].get("predicted").is_none());
+        }
+    }
+
+    #[test]
+    fn pump_battery_is_a_whole_number() {
+        for (level, percent) in [(dec!(0.60), "60"), (dec!(0.675), "68"), (dec!(1.0), "100")] {
+            let status = status_with(None, None, Some(level), None, Some(at(19, 14, 0)));
+            let ds = package_to_devicestatus(&status, &device()).expect("emits a doc");
+            let doc = serde_json::to_value(&ds).unwrap();
+            assert_eq!(doc["pump"]["battery"]["percent"].to_string(), percent);
         }
     }
 

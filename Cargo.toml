@@ -35,4 +35,4 @@ flate2 = { version = "1.1.9", default-features = false, features = ["rust_backen
 # Patching the upstream source instead of depending on the fork directly makes
 # tidepoolsync build against the same copy.
 [patch."https://github.com/E-Allie/nightscout-rs.git"]
-nightscout = { git = "https://github.com/Atkion/nightscout-rs.git", rev = "fe1b3f1200803a57b7a9c8555dbaec76213b016d" }
+nightscout = { git = "https://github.com/Atkion/nightscout-rs.git", rev = "a76993e46cda0e0a6b5bdf347bd4ddc6e6c99d72" }

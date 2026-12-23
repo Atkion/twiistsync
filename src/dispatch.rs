@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result};
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use nightscout::NightscoutClient;
@@ -46,16 +46,32 @@ pub enum DedupRule {
     Event(&'static str),
     /// Any other Temp Basal within TEMP_BASAL_DEDUP_WINDOW_MS.
     TempBasal,
+    /// A devicestatus with this exact date. Nocturne ignores the identifier
+    /// of a devicestatus, so a restart would store the latest one twice.
+    Devicestatus,
 }
 
 pub trait DedupKey {
     fn dedup_rule(&self) -> Option<DedupRule> {
         None
     }
+
+    /// The treatment itself, if it is a Temp Basal.
+    fn temp_basal(&self) -> Option<&nightscout::Treatment> {
+        None
+    }
 }
 impl DedupKey for EntryDocument<'_> {}
-impl DedupKey for Devicestatus {}
+impl DedupKey for Devicestatus {
+    fn dedup_rule(&self) -> Option<DedupRule> {
+        Some(DedupRule::Devicestatus)
+    }
+}
 impl DedupKey for nightscout::Treatment {
+    fn temp_basal(&self) -> Option<&nightscout::Treatment> {
+        (self.event_type.as_deref() == Some("Temp Basal")).then_some(self)
+    }
+
     fn dedup_rule(&self) -> Option<DedupRule> {
         if self.is_bolus() {
             return self.insulin.map(DedupRule::Bolus);
@@ -244,7 +260,13 @@ fn post_one<T: Serialize + HasBaseDate + DedupKey>(
             DedupRule::Event(event_type) => {
                 ns.has_matching_treatment(event_type, ts, TREATMENT_DEDUP_WINDOW_MS)
             }
-            DedupRule::TempBasal => has_other_temp_basal(ns, ts),
+            DedupRule::TempBasal => match has_other_temp_basal(ns, ts) {
+                Ok(false) => doc
+                    .temp_basal()
+                    .map_or(Ok(false), |basal| update_imported_basal(ns, basal)),
+                other => other,
+            },
+            DedupRule::Devicestatus => has_devicestatus(ns, ts),
         };
         match found {
             Ok(true) => {
@@ -270,6 +292,61 @@ fn has_other_temp_basal(ns: &NightscoutClient, date_ms: i64) -> Result<bool> {
         ns.has_matching_treatment("Temp Basal", date_ms - half - 1, half)?
             || ns.has_matching_treatment("Temp Basal", date_ms + half + 1, half)?,
     )
+}
+
+fn has_devicestatus(ns: &NightscoutClient, date_ms: i64) -> Result<bool> {
+    let query = format!("date$gte={date_ms}&date$lte={date_ms}&fields=identifier&limit=1");
+    let found: Vec<serde_json::Value> = ns.search("devicestatus", &query)?;
+    Ok(!found.is_empty())
+}
+
+/// A stored Temp Basal, as far as recognising an imported copy needs it.
+#[derive(Debug, Deserialize)]
+struct StoredBasal {
+    identifier: Option<String>,
+    #[serde(default, with = "rust_decimal::serde::arbitrary_precision_option")]
+    duration: Option<Decimal>,
+}
+
+/// Look for `basal` stored under another id, and bring its duration up to
+/// date. Returns whether there is one, so that `basal` need not be posted.
+///
+/// Nocturne's Nightscout import stores treatments under their database ids.
+/// After moving twiistsync from that Nightscout to Nocturne, posting the
+/// phases the import already brought would store them a second time.
+fn update_imported_basal(ns: &NightscoutClient, basal: &nightscout::Treatment) -> Result<bool> {
+    let Some(id) = basal.base.identifier.as_deref() else {
+        return Ok(false);
+    };
+    let date = basal.base.date;
+    let query = format!(
+        "eventType=Temp%20Basal&date$gte={date}&date$lte={date}\
+         &fields=identifier,duration&limit=10"
+    );
+    let found: Vec<StoredBasal> = ns.search("treatments", &query)?;
+    if found.iter().any(|b| b.identifier.as_deref() == Some(id)) {
+        return Ok(false);
+    }
+    let Some((copy, copy_id)) = found
+        .iter()
+        .find_map(|b| b.identifier.as_deref().map(|copy_id| (b, copy_id)))
+    else {
+        return Ok(false);
+    };
+    // Nocturne returns ids of its own, but finds a document by ours.
+    if ns.document_exists("treatments", id)? {
+        return Ok(false);
+    }
+    if copy.duration != basal.duration {
+        #[derive(Serialize)]
+        struct Duration {
+            #[serde(with = "rust_decimal::serde::arbitrary_precision_option")]
+            duration: Option<Decimal>,
+        }
+        let duration = basal.duration;
+        ns.patch_document("treatments", copy_id, &Duration { duration })?;
+    }
+    Ok(true)
 }
 
 pub(crate) fn dispatch<T: Serialize>(
